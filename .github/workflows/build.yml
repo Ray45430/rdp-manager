@@ -3,6 +3,10 @@ name: Build Windows x64
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - '使用说明.txt'
   workflow_dispatch:
 
 jobs:

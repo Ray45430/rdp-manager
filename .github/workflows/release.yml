@@ -1,0 +1,54 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rs
+
+      - name: Run tests
+        working-directory: rs
+        run: cargo test
+
+      - name: Build release exe
+        working-directory: rs
+        run: cargo build --release
+
+      - name: Package release assets
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\pkg | Out-Null
+          Copy-Item "rs/target/release/rdp-manager.exe" "dist/RDP-Manager-win64.exe"
+          Copy-Item "rs/target/release/rdp-manager.exe" "dist/pkg/RDP管理器.exe"
+          Copy-Item "使用说明.txt" "dist/pkg/使用说明.txt"
+          Copy-Item "关闭未知连接警告.bat" "dist/pkg/关闭未知连接警告.bat"
+          Compress-Archive -Path "dist/pkg/*" -DestinationPath "dist/rdp-manager-win64-$env:TAG.zip" -Force
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $exe = "dist/RDP-Manager-win64.exe#RDP管理器.exe (单文件)"
+          $zip = "dist/rdp-manager-win64-$env:TAG.zip#rdp-manager-win64-$env:TAG.zip (含说明便携包)"
+          gh release create $env:TAG $exe $zip --title "$env:TAG - RDP 连接管理器（Windows x64 便携版）" --generate-notes
