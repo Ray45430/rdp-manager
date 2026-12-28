@@ -5,7 +5,7 @@ use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT,
 };
 use windows_sys::Win32::Security::Credentials::{
     CREDENTIALW, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CredDeleteW, CredWriteW,
@@ -18,15 +18,16 @@ use windows_sys::Win32::System::Threading::{
     AttachThreadInput, CreateMutexW, GetCurrentThreadId, GetExitCodeProcess, INFINITE, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
 };
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
     ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, FindWindowW, GetForegroundWindow, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    SystemParametersInfoW, WS_OVERLAPPEDWINDOW,
 };
 
 fn wide(s: &str) -> Vec<u16> {
@@ -175,6 +176,55 @@ pub fn screen_dip_size() -> (i32, i32) {
     }
 }
 
+/// 根据目标远程分辨率与当前主屏工作区，计算居中普通窗口的物理像素矩形 (left, top, right, bottom)，
+/// 用于写入 `.rdp` 的 `winposstr:s:0,1,left,top,right,bottom`，避免 mstsc 默认最大化贴左上角或拖动缩成小窗。
+pub fn centered_rdp_winpos(remote_w: i64, remote_h: i64) -> (i32, i32, i32, i32) {
+    let rw = remote_w.clamp(320, 16384) as i32;
+    let rh = remote_h.clamp(240, 16384) as i32;
+    unsafe {
+        let mut work: RECT = std::mem::zeroed();
+        let got_work = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut work as *mut RECT as *mut core::ffi::c_void,
+            0,
+        ) != 0;
+        if !got_work || work.right <= work.left || work.bottom <= work.top {
+            work = RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN).max(rw + 16),
+                bottom: GetSystemMetrics(SM_CYSCREEN).max(rh + 39),
+            };
+        }
+        let dpi = match GetDpiForSystem() {
+            0 => 96,
+            d => d,
+        };
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: rw,
+            bottom: rh,
+        };
+        let (outer_w, outer_h) = if AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, 0, dpi) != 0 {
+            (
+                (frame.right - frame.left).max(rw + 16),
+                (frame.bottom - frame.top).max(rh + 39),
+            )
+        } else {
+            (rw + 16, rh + 39)
+        };
+        let work_w = work.right - work.left;
+        let work_h = work.bottom - work.top;
+        let w = outer_w.min(work_w);
+        let h = outer_h.min(work_h);
+        let left = work.left + ((work_w - w) / 2).max(0);
+        let top = work.top + ((work_h - h) / 2).max(0);
+        (left, top, left + w, top + h)
+    }
+}
+
 // ---------------- 窗口置前 ----------------
 
 struct EnumCtx {
@@ -223,7 +273,9 @@ pub fn bring_to_front(hwnd: HWND) {
         if fg_tid != 0 && fg_tid != cur {
             attached = AttachThreadInput(cur, fg_tid, 1) != 0;
         }
-        ShowWindow(hwnd, SW_RESTORE);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         if attached {

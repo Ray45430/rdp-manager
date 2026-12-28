@@ -277,9 +277,13 @@ fn build_rdp_text(c: &Conn, cred_mode: bool, password_valid: bool) -> String {
     if c.fullscreen {
         lines.push("screen mode id:i:2".into());
     } else {
+        let rw = if c.width > 0 { c.width } else { 1920 };
+        let rh = if c.height > 0 { c.height } else { 1080 };
+        let (l, t, r, b) = win::centered_rdp_winpos(rw, rh);
         lines.push("screen mode id:i:1".into());
-        lines.push(format!("desktopwidth:i:{}", if c.width > 0 { c.width } else { 1920 }));
-        lines.push(format!("desktopheight:i:{}", if c.height > 0 { c.height } else { 1080 }));
+        lines.push(format!("desktopwidth:i:{}", rw));
+        lines.push(format!("desktopheight:i:{}", rh));
+        lines.push(format!("winposstr:s:0,1,{},{},{},{}", l, t, r, b));
         lines.push("smart sizing:i:0".into());
         lines.push("dynamic resolution:i:0".into());
     }
@@ -1366,6 +1370,7 @@ mod tests {
         assert!(t.contains("desktopwidth:i:1600"));
         assert!(t.contains("desktopheight:i:900"));
         assert!(t.contains("screen mode id:i:1"));
+        assert!(t.contains("winposstr:s:0,1,"));
         // 内嵌密码模式：username + password 成对
         let t = build_rdp_text(&c, false, true);
         assert!(t.contains("username:s:ray"));
@@ -1384,6 +1389,7 @@ mod tests {
         assert!(t.contains("full address:s:10.0.0.5:13389"));
         assert!(t.contains("screen mode id:i:2"));
         assert!(!t.contains("desktopwidth"));
+        assert!(!t.contains("winposstr:"));
     }
 
     #[test]
