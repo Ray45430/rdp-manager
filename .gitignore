@@ -1,0 +1,20 @@
+# Rust build outputs
+rs/target/
+**/*.rs.bk
+
+# User runtime data & secrets (never commit!)
+connections.json
+settings.json
+*.rdp
+*.tmp
+*.bak
+launch.log
+launch.log.old
+
+# Prebuilt binaries (published via GitHub Releases)
+RDP管理器.exe
+*.exe
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
