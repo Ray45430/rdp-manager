@@ -6,7 +6,6 @@
 
 mod win;
 
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -20,7 +19,6 @@ use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 const PAGE_TITLE: &str = "RDP 连接管理器";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PRESETS: [(i64, i64); 6] = [
     (1920, 1080),
     (1600, 900),
@@ -236,21 +234,25 @@ fn decrypt_password(blob_b64: &str) -> Result<String, String> {
 
 // ---------------- mstsc ----------------
 
-fn build_rdp_text(c: &Conn, cred_mode: bool, password_valid: bool) -> String {
-    let host = sanitize_rdp_field(&c.host);
-    let user = sanitize_rdp_field(&c.user);
-    let port = if (1..=65535).contains(&c.port) {
-        c.port
+fn format_rdp_addr(host: &str, port: i64) -> String {
+    let host = sanitize_rdp_field(host);
+    let port = if (1..=65535).contains(&port) {
+        port
     } else {
         3389
     };
-    let addr = if port == 3389 {
-        host.clone()
+    if port == 3389 {
+        host
     } else if host.contains(':') && !host.starts_with('[') {
         format!("[{}]:{}", host, port)
     } else {
         format!("{}:{}", host, port)
-    };
+    }
+}
+
+fn build_rdp_text(c: &Conn, cred_mode: bool, password_valid: bool) -> String {
+    let user = sanitize_rdp_field(&c.user);
+    let addr = format_rdp_addr(&c.host, c.port);
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("full address:s:{}", addr));
     if cred_mode {
@@ -364,6 +366,9 @@ fn launch_mstsc(c: &Conn, tmp_dir: &Path) -> Result<(u32, LaunchMode), String> {
     let rdp_path = tmp_dir.join(format!("{}.rdp", if c.id.is_empty() { "conn" } else { &c.id }));
     let host = sanitize_rdp_field(&c.host);
     let user = sanitize_rdp_field(&c.user);
+    let addr = format_rdp_addr(&c.host, c.port);
+    // 自动将该主机写入当前用户 LocalDevices（0xFFFF），跳过“无法识别发布者”重复弹窗（无需管理员权限）
+    win::trust_local_device(&addr, &host);
     let empty_pwd = c.no_password;
     let pwd_valid =
         !empty_pwd && !c.password_blob.is_empty() && decrypt_password(&c.password_blob).is_ok();
@@ -373,26 +378,7 @@ fn launch_mstsc(c: &Conn, tmp_dir: &Path) -> Result<(u32, LaunchMode), String> {
         // ② 把 UsernameHint 写成该连接的用户名，让凭据框预填正确账号。
         if !host.is_empty() {
             win::delete_termsrv_credential(&host);
-            if !user.is_empty() {
-                let key = format!(
-                    "HKCU\\Software\\Microsoft\\Terminal Server Client\\Servers\\{}",
-                    host
-                );
-                let _ = Command::new("reg")
-                    .args([
-                        "add",
-                        &key,
-                        "/v",
-                        "UsernameHint",
-                        "/t",
-                        "REG_SZ",
-                        "/d",
-                        &user,
-                        "/f",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-            }
+            win::set_username_hint(&host, &user);
         }
         false
     } else if pwd_valid {
@@ -904,7 +890,7 @@ impl eframe::App for App {
                     };
                     if ui
                         .add_enabled(!busy, egui::Button::new(btn_text))
-                        .on_hover_text("切换 .rdp 未知连接警告（写 HKLM 策略，需要管理员确认）")
+                        .on_hover_text("切换 Win11 .rdp 未知连接警告策略（写 HKLM RedirectionWarningDialogVersion=1，配合自动写入 LocalDevices 实现免弹窗，需要管理员确认）")
                         .clicked()
                     {
                         self.toggle_warning(&ctx);

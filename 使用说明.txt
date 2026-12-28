@@ -25,10 +25,9 @@
   也可以点「跳过」，之后在窗口底部随时切换
 
 未知连接警告开关（窗口底部右侧）
-- 显示当前状态「未知连接警告：开启 / 已关闭」，旁边按钮一键切换
-- 关闭 = 写 HKLM 策略 RedirectionWarningDialogVersion=1（.rdp 不再弹防钓鱼警告）
-- 开启 = 删除该策略值（恢复 Windows 默认警告）
-- 切换需要管理员权限，点击后会弹 UAC 确认
+- 连接时程序会自动把目标主机写入当前用户的 HKCU\Software\Microsoft\Terminal Server Client\LocalDevices（0xFFFF，无需管理员权限），避免重复弹出“无法识别此远程连接的发布者”警告
+- 在新版 Win11（24H2/25H2/26H2）上，还需配合底部开关写入 HKLM 策略 RedirectionWarningDialogVersion=1（回退为经典弹窗机制，否则新版强弹窗会忽略 LocalDevices），点击后弹 UAC 确认
+- 点「开启警告」会删除该 HKLM 策略值（恢复 Windows 默认行为）
 
 换电脑
 - 拷走整个文件夹即可；地址、用户名、分辨率、备注都能用

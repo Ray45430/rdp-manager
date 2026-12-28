@@ -33,4 +33,6 @@ cargo build --release
 ## 安全说明
 
 - `.rdp` 中默认写入 `authentication level:i:0`（跳过服务器证书校验告警），适合可信内网/自建环境；在不可信公网使用时请注意中间人风险。
-- “关闭未知连接警告”会写入系统级策略 `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client\RedirectionWarningDialogVersion = 1`，对本机所有 `.rdp` 文件生效，可随时在界面底部恢复开启。
+- “免未知发布者弹窗”由两部分配合实现：
+  1. 每次连接前自动写入当前用户 `HKCU\Software\Microsoft\Terminal Server Client\LocalDevices\<host> = 0xFFFF`（无需管理员权限），免去每台主机首次/重复弹出“无法识别此远程连接的发布者”提示。
+  2. 底部“关闭警告”开关写入系统级策略 `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client\RedirectionWarningDialogVersion = 1`，用于在新版 Windows 11（24H2/25H2/26H2）上回退经典弹窗机制使 `LocalDevices` 生效，可随时恢复默认。

@@ -297,6 +297,65 @@ pub fn proc_exe(pid: u32) -> String {
 
 const POLICY_KEY: &str = "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\\Client";
 const POLICY_VALUE: &str = "RedirectionWarningDialogVersion";
+const LOCAL_DEVICES_KEY: &str = "Software\\Microsoft\\Terminal Server Client\\LocalDevices";
+
+/// 写入当前用户 LocalDevices 位掩码（0xFFFF），让 mstsc 对该主机不再重复弹“未知发布者”警告（无需管理员权限）。
+pub fn trust_local_device(addr: &str, host: &str) {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegSetKeyValueW};
+    use windows::core::PCWSTR;
+    let key = wide(LOCAL_DEVICES_KEY);
+    let mask: u32 = 0xFFFF;
+    let mut names: Vec<&str> = Vec::new();
+    let addr = addr.trim();
+    let host = host.trim();
+    if !addr.is_empty() {
+        names.push(addr);
+    }
+    if !host.is_empty() && host != addr {
+        names.push(host);
+    }
+    unsafe {
+        for name in names {
+            let name_w = wide(name);
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key.as_ptr()),
+                PCWSTR(name_w.as_ptr()),
+                REG_DWORD.0,
+                Some(&mask as *const u32 as *const core::ffi::c_void),
+                4,
+            );
+        }
+    }
+}
+
+/// 写入 HKCU\Software\Microsoft\Terminal Server Client\Servers\<host>\UsernameHint，用于空密码连接预填用户名。
+pub fn set_username_hint(host: &str, user: &str) {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    use windows::core::PCWSTR;
+    let host = host.trim();
+    let user = user.trim();
+    if host.is_empty() || user.is_empty() {
+        return;
+    }
+    let key = wide(&format!(
+        "Software\\Microsoft\\Terminal Server Client\\Servers\\{}",
+        host
+    ));
+    let name = wide("UsernameHint");
+    let val = wide(user);
+    let byte_len = (val.len() * 2) as u32;
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            REG_SZ.0,
+            Some(val.as_ptr() as *const core::ffi::c_void),
+            byte_len,
+        );
+    }
+}
 
 /// 当前策略：true = 未知连接警告已关闭（RedirectionWarningDialogVersion = 1）；false = 警告开启
 pub fn warning_disabled() -> bool {
