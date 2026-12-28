@@ -186,6 +186,50 @@ fn sanitize_rdp_field(s: &str) -> String {
         .collect()
 }
 
+/// 拆分主机与端口：
+/// - 支持 `10.0.0.1:13389`、`host.local:3390`、`[fe80::1]:13389` 自动拆出端口；
+/// - 裸 IPv6（如 `fe80::1`）不误拆；
+/// - 未带端口时使用端口输入框的值，为空或非法时默认 `3389`。
+fn split_host_port(raw_host: &str, raw_port: &str) -> (String, i64) {
+    let h = sanitize_rdp_field(raw_host);
+    let fallback_port = clean_port(raw_port, 3389);
+    if h.is_empty() {
+        return (h, fallback_port);
+    }
+    // [IPv6]:port 或 [IPv6]
+    if let Some(rest) = h.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let addr = rest[..end].trim();
+            let after = rest[end + 1..].trim();
+            if let Some(p_str) = after.strip_prefix(':') {
+                if let Ok(p) = p_str.trim().parse::<i64>() {
+                    if (1..=65535).contains(&p) {
+                        return (addr.to_string(), p);
+                    }
+                }
+            }
+            if after.is_empty() && !addr.is_empty() {
+                return (addr.to_string(), fallback_port);
+            }
+        }
+        return (h, fallback_port);
+    }
+    // 单冒号 host:port（不含裸 IPv6 的多冒号）
+    if h.matches(':').count() == 1 {
+        if let Some((addr, p_str)) = h.split_once(':') {
+            let addr = addr.trim();
+            if !addr.is_empty() {
+                if let Ok(p) = p_str.trim().parse::<i64>() {
+                    if (1..=65535).contains(&p) {
+                        return (addr.to_string(), p);
+                    }
+                }
+            }
+        }
+    }
+    (h, fallback_port)
+}
+
 fn now_str() -> String {
     unsafe {
         let mut st: SYSTEMTIME = std::mem::zeroed();
@@ -366,6 +410,24 @@ impl LaunchMode {
 
 /// 返回 (mstsc pid, 实际凭据模式)
 fn launch_mstsc(c: &Conn, tmp_dir: &Path) -> Result<(u32, LaunchMode), String> {
+    launch_mstsc_inner(c, None, tmp_dir)
+}
+
+/// 临时连接（仅连一次，不落盘 connections.json；明文密码仅在内存中直接写入会话凭据管理器）
+fn launch_mstsc_quick(c: &Conn, plain_pwd: &str, tmp_dir: &Path) -> Result<(u32, LaunchMode), String> {
+    let opt = if c.no_password || plain_pwd.is_empty() {
+        None
+    } else {
+        Some(plain_pwd)
+    };
+    launch_mstsc_inner(c, opt, tmp_dir)
+}
+
+fn launch_mstsc_inner(
+    c: &Conn,
+    plain_pwd: Option<&str>,
+    tmp_dir: &Path,
+) -> Result<(u32, LaunchMode), String> {
     let _ = std::fs::create_dir_all(tmp_dir);
     let rdp_path = tmp_dir.join(format!("{}.rdp", if c.id.is_empty() { "conn" } else { &c.id }));
     let host = sanitize_rdp_field(&c.host);
@@ -374,9 +436,8 @@ fn launch_mstsc(c: &Conn, tmp_dir: &Path) -> Result<(u32, LaunchMode), String> {
     // 自动将该主机写入当前用户 LocalDevices（0xFFFF），跳过“无法识别发布者”重复弹窗（无需管理员权限）
     win::trust_local_device(&addr, &host);
     let empty_pwd = c.no_password;
-    let pwd_valid =
-        !empty_pwd && !c.password_blob.is_empty() && decrypt_password(&c.password_blob).is_ok();
-    let cred_ok = if empty_pwd {
+    let mut rdp_conn = c.clone();
+    let (cred_ok, pwd_valid) = if empty_pwd {
         // 空密码：mstsc 强制弹凭据框（Windows 客户端对空密码要求交互确认）。
         // ① 删掉旧 TERMSRV 条目，避免 mstsc 拿旧账号密码误登；
         // ② 把 UsernameHint 写成该连接的用户名，让凭据框预填正确账号。
@@ -384,15 +445,32 @@ fn launch_mstsc(c: &Conn, tmp_dir: &Path) -> Result<(u32, LaunchMode), String> {
             win::delete_termsrv_credential(&host);
             win::set_username_hint(&host, &user);
         }
-        false
-    } else if pwd_valid {
-        write_credential(c)
-    } else {
-        // 未保存密码或密文解不开：清掉同主机残留的旧凭据，避免 mstsc 用旧凭据误登
-        if !host.is_empty() {
-            win::delete_termsrv_credential(&host);
+        (false, false)
+    } else if let Some(pwd) = plain_pwd {
+        let cred_ok = if !host.is_empty() {
+            win::write_termsrv_credential(&host, &user, pwd)
+        } else {
+            false
+        };
+        if cred_ok {
+            (true, true)
+        } else if let Ok(blob) = encrypt_password(pwd) {
+            rdp_conn.password_blob = blob;
+            (false, true)
+        } else {
+            (false, false)
         }
-        false
+    } else {
+        let valid = !c.password_blob.is_empty() && decrypt_password(&c.password_blob).is_ok();
+        if valid {
+            (write_credential(c), true)
+        } else {
+            // 未保存密码或密文解不开：清掉同主机残留的旧凭据，避免 mstsc 用旧凭据误登
+            if !host.is_empty() {
+                win::delete_termsrv_credential(&host);
+            }
+            (false, false)
+        }
     };
     let mode = if empty_pwd {
         LaunchMode::EmptyPasswordPrompt
@@ -406,16 +484,17 @@ fn launch_mstsc(c: &Conn, tmp_dir: &Path) -> Result<(u32, LaunchMode), String> {
     log_line(
         tmp_dir,
         &format!(
-            "launch host={} user={} cred_ok={} pwd_valid={} no_password={} mode={}",
+            "launch host={} user={} cred_ok={} pwd_valid={} no_password={} quick={} mode={}",
             host,
             user,
             cred_ok,
             pwd_valid,
             empty_pwd,
+            c.id == "_quick",
             mode.log_tag()
         ),
     );
-    let text = build_rdp_text(c, cred_ok, pwd_valid);
+    let text = build_rdp_text(&rdp_conn, cred_ok, pwd_valid);
     write_rdp_file(&rdp_path, &text).map_err(|e| format!("写 .rdp 失败: {}", e))?;
     let child = Command::new("mstsc.exe")
         .arg(&rdp_path)
@@ -621,11 +700,12 @@ impl App {
     fn save_edit(&mut self) {
         let extracted = {
             let Some(e) = self.edit.as_ref() else { return };
+            let (host, port) = split_host_port(&e.host, &e.port);
             (
                 e.id.clone(),
                 e.name.trim().to_string(),
-                sanitize_rdp_field(&e.host),
-                clean_port(&e.port, 3389),
+                host,
+                port,
                 sanitize_rdp_field(&e.user),
                 clean_int(&e.width, 1920),
                 clean_int(&e.height, 1080),
@@ -639,7 +719,11 @@ impl App {
             extracted;
         if name.is_empty() || host.is_empty() {
             if let Some(e) = self.edit.as_mut() {
-                e.error = "名称和主机不能为空".into();
+                e.error = if host.is_empty() {
+                    "主机不能为空".into()
+                } else {
+                    "保存需要填写名称（只想连一次请点「仅连接一次」）".into()
+                };
             }
             return;
         }
@@ -704,6 +788,65 @@ impl App {
         self.edit = None;
         if self.save_data() {
             self.set_status("已保存", false);
+        }
+    }
+
+    fn connect_once_from_edit(&mut self) {
+        let extracted = {
+            let Some(e) = self.edit.as_ref() else { return };
+            let (host, port) = split_host_port(&e.host, &e.port);
+            (
+                host,
+                port,
+                sanitize_rdp_field(&e.user),
+                clean_int(&e.width, 1920),
+                clean_int(&e.height, 1080),
+                e.fullscreen,
+                e.password.clone(),
+                e.no_password,
+            )
+        };
+        let (host, port, user, width, height, fullscreen, pwd, no_password) = extracted;
+        if host.is_empty() {
+            if let Some(e) = self.edit.as_mut() {
+                e.error = "主机不能为空".into();
+            }
+            return;
+        }
+        let c = Conn {
+            id: "_quick".into(),
+            host: host.clone(),
+            port,
+            user: user.clone(),
+            width,
+            height,
+            fullscreen,
+            no_password,
+            ..Default::default()
+        };
+        match launch_mstsc_quick(&c, &pwd, &self.tmp_dir) {
+            Ok((pid, mode)) => {
+                self.edit = None;
+                let addr = format_rdp_addr(&host, port);
+                self.set_status(
+                    &format!(
+                        "已启动临时连接 mstsc (pid {})  {}@{}  [{}]（未保存）",
+                        pid,
+                        user,
+                        addr,
+                        mode.status_label()
+                    ),
+                    false,
+                );
+                std::thread::spawn(move || {
+                    win::foreground_when_ready(pid, Duration::from_secs(25));
+                });
+            }
+            Err(err) => {
+                if let Some(e) = self.edit.as_mut() {
+                    e.error = err;
+                }
+            }
         }
     }
 
@@ -1031,17 +1174,14 @@ impl eframe::App for App {
         // ---- 编辑对话框 ----
         if self.edit.is_some() {
             let mut open = true;
-            let title = if self
+            let is_new = self
                 .edit
                 .as_ref()
                 .map(|e| e.id.is_empty())
-                .unwrap_or(true)
-            {
-                "新建连接"
-            } else {
-                "编辑连接"
-            };
+                .unwrap_or(true);
+            let title = if is_new { "新建连接" } else { "编辑连接" };
             let mut do_save = false;
+            let mut do_quick_connect = false;
             let mut do_cancel = false;
             egui::Window::new(title)
                 .collapsible(false)
@@ -1050,34 +1190,53 @@ impl eframe::App for App {
                 .open(&mut open)
                 .show(&ctx, |ui| {
                     if let Some(e) = self.edit.as_mut() {
+                        let mut enter_pressed = false;
                         egui::Grid::new("edit_grid")
                             .num_columns(2)
                             .spacing([10.0, 8.0])
                             .show(ui, |ui| {
                                 ui.label("名称");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut e.name).desired_width(280.0),
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut e.name)
+                                        .hint_text(if is_new {
+                                            "保存时必填；仅连接一次可留空"
+                                        } else {
+                                            ""
+                                        })
+                                        .desired_width(280.0),
                                 );
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    enter_pressed = true;
+                                }
                                 ui.end_row();
 
                                 ui.label("主机");
-                                ui.add(
+                                let r = ui.add(
                                     egui::TextEdit::singleline(&mut e.host)
-                                        .hint_text("IP 或主机名")
+                                        .hint_text("IP 或主机名（可带 :端口，不带默认 3389）")
                                         .desired_width(280.0),
                                 );
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    enter_pressed = true;
+                                }
                                 ui.end_row();
 
                                 ui.label("端口");
-                                ui.add(
+                                let r = ui.add(
                                     egui::TextEdit::singleline(&mut e.port).desired_width(80.0),
                                 );
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    enter_pressed = true;
+                                }
                                 ui.end_row();
 
                                 ui.label("用户名");
-                                ui.add(
+                                let r = ui.add(
                                     egui::TextEdit::singleline(&mut e.user).desired_width(280.0),
                                 );
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    enter_pressed = true;
+                                }
                                 ui.end_row();
 
                                 ui.label("密码");
@@ -1091,13 +1250,18 @@ impl eframe::App for App {
                                     } else {
                                         "留空则不存密码（连接时会弹框）"
                                     };
-                                    ui.add_enabled(
+                                    let r = ui.add_enabled(
                                         !e.no_password,
                                         egui::TextEdit::singleline(&mut e.password)
                                             .password(true)
                                             .hint_text(hint)
                                             .desired_width(280.0),
                                     );
+                                    if r.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        enter_pressed = true;
+                                    }
                                     ui.checkbox(&mut e.no_password, "空密码（该账号没有密码）");
                                 });
                                 ui.end_row();
@@ -1139,11 +1303,21 @@ impl eframe::App for App {
                                 ui.end_row();
 
                                 ui.label("备注");
-                                ui.add(
+                                let r = ui.add(
                                     egui::TextEdit::singleline(&mut e.note).desired_width(280.0),
                                 );
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    enter_pressed = true;
+                                }
                                 ui.end_row();
                             });
+                        if enter_pressed {
+                            if is_new && e.name.trim().is_empty() && !e.host.trim().is_empty() {
+                                do_quick_connect = true;
+                            } else {
+                                do_save = true;
+                            }
+                        }
                         if !e.error.is_empty() {
                             ui.add_space(4.0);
                             ui.colored_label(egui::Color32::from_rgb(220, 90, 70), &e.error);
@@ -1156,6 +1330,16 @@ impl eframe::App for App {
                             {
                                 do_save = true;
                             }
+                            if is_new
+                                && ui
+                                    .button("仅连接一次")
+                                    .on_hover_text(
+                                        "不写入 connections.json，名称可留空；未填名称时按回车也可直接触发",
+                                    )
+                                    .clicked()
+                            {
+                                do_quick_connect = true;
+                            }
                             if ui.button("取消").clicked() {
                                 do_cancel = true;
                             }
@@ -1164,6 +1348,8 @@ impl eframe::App for App {
                 });
             if do_save {
                 self.save_edit();
+            } else if do_quick_connect {
+                self.connect_once_from_edit();
             } else if do_cancel || !open {
                 self.edit = None;
             }
@@ -1466,11 +1652,17 @@ mod tests {
         std::fs::write(&bad, "{ broken json").unwrap();
         assert!(load_connections(&bad).is_err());
 
-        // 端口范围与 IPv6/换行清理校验
+        // 端口范围与 IPv6/换行清理/host:port 拆分校验
         assert_eq!(clean_port("3389", 3389), 3389);
         assert_eq!(clean_port("70000", 3389), 3389);
         assert_eq!(clean_port("0", 3389), 3389);
         assert_eq!(sanitize_rdp_field("10.0.0.1\r\nfoo"), "10.0.0.1foo");
+        assert_eq!(split_host_port("10.144.0.1", "3389"), ("10.144.0.1".into(), 3389));
+        assert_eq!(split_host_port("10.144.0.1", ""), ("10.144.0.1".into(), 3389));
+        assert_eq!(split_host_port("10.144.0.1", "13389"), ("10.144.0.1".into(), 13389));
+        assert_eq!(split_host_port("10.144.0.1:13389", "3389"), ("10.144.0.1".into(), 13389));
+        assert_eq!(split_host_port("[fe80::1]:13389", "3389"), ("fe80::1".into(), 13389));
+        assert_eq!(split_host_port("fe80::1", "3389"), ("fe80::1".into(), 3389));
         let ipv6 = Conn {
             host: "fe80::1".into(),
             port: 13389,
