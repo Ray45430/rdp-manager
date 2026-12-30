@@ -5,6 +5,7 @@ on:
     branches: [ main ]
     paths-ignore:
       - 'README.md'
+      - 'CHANGELOG.md'
       - 'LICENSE'
       - '使用说明.txt'
   workflow_dispatch:
