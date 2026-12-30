@@ -8,6 +8,7 @@ mod win;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -423,13 +424,55 @@ fn launch_mstsc_quick(c: &Conn, plain_pwd: &str, tmp_dir: &Path) -> Result<(u32,
     launch_mstsc_inner(c, opt, tmp_dir)
 }
 
+static QUICK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn cleanup_old_quick_rdps(tmp_dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(tmp_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("_quick") || !name.ends_with(".rdp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|age| age >= max_age)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn next_quick_rdp_path(tmp_dir: &Path) -> PathBuf {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = QUICK_SEQ.fetch_add(1, Ordering::Relaxed);
+    tmp_dir.join(format!("_quick_{}_{}.rdp", ms, seq))
+}
+
 fn launch_mstsc_inner(
     c: &Conn,
     plain_pwd: Option<&str>,
     tmp_dir: &Path,
 ) -> Result<(u32, LaunchMode), String> {
     let _ = std::fs::create_dir_all(tmp_dir);
-    let rdp_path = tmp_dir.join(format!("{}.rdp", if c.id.is_empty() { "conn" } else { &c.id }));
+    let rdp_path = if c.id == "_quick" {
+        cleanup_old_quick_rdps(tmp_dir, Duration::from_secs(60));
+        next_quick_rdp_path(tmp_dir)
+    } else {
+        tmp_dir.join(format!("{}.rdp", if c.id.is_empty() { "conn" } else { &c.id }))
+    };
     let host = sanitize_rdp_field(&c.host);
     let user = sanitize_rdp_field(&c.user);
     let addr = format_rdp_addr(&c.host, c.port);
@@ -611,7 +654,7 @@ impl App {
             Some(e) => (format!("{}（已保护原文件，保存前会自动备份）", e), true),
             None => (String::new(), false),
         };
-        Self {
+        let mut app = Self {
             data_file,
             settings_file,
             tmp_dir,
@@ -628,7 +671,12 @@ impl App {
             warning_disabled,
             warning_rx: None,
             first_run,
+        };
+        // 启动时若未保存任何连接且无引导窗/无配置损坏告警，自动弹出「新建连接」省一步点击
+        if app.conns.is_empty() && app.load_error.is_none() && app.first_run.is_none() {
+            app.open_new();
         }
+        app
     }
 
     fn set_status(&mut self, msg: &str, err: bool) {
@@ -1445,6 +1493,9 @@ impl eframe::App for App {
                 }
                 self.settings.first_run_done = true;
                 save_settings(&self.settings_file, &self.settings);
+                if self.conns.is_empty() && self.load_error.is_none() && self.edit.is_none() {
+                    self.open_new();
+                }
             }
         }
     }
@@ -1663,6 +1714,10 @@ mod tests {
         assert_eq!(split_host_port("10.144.0.1:13389", "3389"), ("10.144.0.1".into(), 13389));
         assert_eq!(split_host_port("[fe80::1]:13389", "3389"), ("fe80::1".into(), 13389));
         assert_eq!(split_host_port("fe80::1", "3389"), ("fe80::1".into(), 3389));
+        // 连续临时连接生成不同的 .rdp 文件名，避免极短间隔覆写竞态
+        let q1 = next_quick_rdp_path(&dir);
+        let q2 = next_quick_rdp_path(&dir);
+        assert_ne!(q1, q2);
         let ipv6 = Conn {
             host: "fe80::1".into(),
             port: 13389,
