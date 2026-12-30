@@ -1043,7 +1043,12 @@ impl eframe::App for App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.heading(PAGE_TITLE);
-                ui.add_space(14.0);
+                ui.label(
+                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .weak()
+                        .size(12.0),
+                );
+                ui.add_space(10.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("搜索 名称 / 主机 / 用户 / 备注")
@@ -1495,6 +1500,7 @@ impl eframe::App for App {
                 save_settings(&self.settings_file, &self.settings);
                 if self.conns.is_empty() && self.load_error.is_none() && self.edit.is_none() {
                     self.open_new();
+                    ctx.request_repaint();
                 }
             }
         }
